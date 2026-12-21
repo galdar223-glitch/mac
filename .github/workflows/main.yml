@@ -1,0 +1,203 @@
+# «السهرة ماك» — بناء الـIPA ونشره في Releases
+#
+# لماذا Releases؟ مساحة Artifacts المجانية في GitHub امتلأت («Artifact storage quota has been hit»)
+# لأن كل بناء كان يخزّن ملف IPA كبير هناك لمدة 90 يوماً. ملفات Releases ليس لها حدّ للمساحة الكلية
+# (كل ملف أقل من 2 GiB)، فالبناء ما عاد يتوقف بسبب المساحة.
+#
+# بعد كل بناء ناجح: صفحة المستودع ← Releases ← أول نسخة ← SahraMAC.ipa
+# رابط ثابت لآخر نسخة دائماً:  https://github.com/<الحساب>/<المستودع>/releases/latest/download/SahraMAC.ipa
+name: Build SahraMAC IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # نشر الـIPA في Releases
+  actions: write    # حذف ملفات Artifacts القديمة لتفريغ المساحة
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      SAHRA_WIDGET: "0"          # "1" = يضيف ودجت الشاشة الرئيسية
+      SAHRA_KEEP_RELEASES: "3"   # كم نسخة IPA تبقى في Releases (الأقدم تُحذف تلقائياً)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build SahraMAC
+        shell: bash
+        run: |
+          WS="$GITHUB_WORKSPACE"
+          mkdir -p "$WS/ipa" "$WS/build-logs"
+
+          # آخر ملف SahraMAC-iOS*.zip رفعته (حسب آخر commit لمسه)
+          ZIP=""; ZT=-1
+          while IFS= read -r -d '' f; do
+            f="${f#./}"
+            t="$(git log -1 --format=%ct -- "$f" 2>/dev/null || true)"; t="${t:-0}"
+            if [ "$t" -gt "$ZT" ] || { [ "$t" -eq "$ZT" ] && [[ "$f" > "$ZIP" ]]; }; then ZIP="$f"; ZT="$t"; fi
+          done < <(find . -path ./.git -prune -o -type f -iname 'SahraMAC-iOS*.zip' -print0)
+
+          if [ -n "$ZIP" ]; then
+            echo "📦 Building from: $ZIP"
+            rm -rf "$WS/_sahra" && mkdir -p "$WS/_sahra"
+            unzip -q -o "$ZIP" -d "$WS/_sahra"
+            SCRIPT="$(find "$WS/_sahra" -maxdepth 3 -type f -name build-ipa.sh ! -path '*/__MACOSX/*' | sed -n 1p)"
+            if [ -z "$SCRIPT" ]; then echo "::error::الملف $ZIP ما فيه build-ipa.sh"; exit 1; fi
+            SRC="$(dirname "$SCRIPT")"
+          elif [ -f build-ipa.sh ]; then
+            SRC="$WS"; ZIP="(ملفات المستودع)"
+          else
+            echo "::error::ما لقيت ملف SahraMAC-iOS*.zip في المستودع — ارفع ملف المشروع أولاً"
+            exit 1
+          fi
+
+          plist_get() {
+            local v
+            if v="$(/usr/libexec/PlistBuddy -c "Print :$1" "$2" 2>/dev/null)"; then printf '%s\n' "$v"; return 0; fi
+            awk -v k="<key>$1</key>" 'f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print; exit } index($0, k) { f = 1 }' "$2" 2>/dev/null
+          }
+          VER="$(plist_get CFBundleShortVersionString "$SRC/App/Info.plist" || true)"
+          BLD="$(plist_get CFBundleVersion "$SRC/App/Info.plist" || true)"
+          {
+            echo "SAHRA_ZIP=$ZIP"
+            echo "SAHRA_VERSION=${VER:-0}"
+            echo "SAHRA_BUILD=${BLD:-0}"
+          } >> "$GITHUB_ENV"
+
+          echo "▶ السهرة ماك ${VER:-?} (${BLD:-?})"
+          rc=0
+          ( cd "$SRC" && bash build-ipa.sh ) 2>&1 | tee "$WS/build-logs/build-output.log" || rc=$?
+
+          cp -R "$SRC/build/logs/." "$WS/build-logs/" 2>/dev/null || true
+          grep -E '^(Done: |Also: )' "$WS/build-logs/build-output.log" > "$RUNNER_TEMP/engines.txt" 2>/dev/null || true
+          for f in SahraMAC.ipa SahraMAC-lite.ipa; do
+            if [ -f "$SRC/$f" ]; then cp "$SRC/$f" "$WS/ipa/"; fi
+          done
+
+          if [ "$rc" != "0" ] || [ ! -f "$WS/ipa/SahraMAC.ipa" ]; then
+            echo "::error::فشل البناء (rc=$rc) — افتح خطوة «Build logs» وانسخ آخر الأسطر"
+            exit 1
+          fi
+          ls -la "$WS/ipa"
+
+      - name: Publish IPA to Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO="$GITHUB_REPOSITORY"
+          VER="${SAHRA_VERSION:-0}"; BLD="${SAHRA_BUILD:-0}"
+          VT="$(printf '%s' "$VER" | tr -c 'A-Za-z0-9._-' '-')"
+          TAG="ipa-${VT}-r${GITHUB_RUN_NUMBER}"
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]; then TAG="${TAG}.${GITHUB_RUN_ATTEMPT}"; fi
+          TITLE="السهرة ماك ${VER} (${BLD})"
+
+          NOTES="$RUNNER_TEMP/notes.md"
+          {
+            echo "**نزّل \`SahraMAC.ipa\` من Assets بالأسفل** وثبّته بـ ESign / Scarlet / GBox / TrollStore / Sideloadly."
+            if [ -f ipa/SahraMAC-lite.ipa ]; then
+              echo ""
+              echo "\`SahraMAC-lite.ipa\` = نفس التطبيق بدون إطار VLC — استخدمه فقط إذا رفضت أداة التوقيع الملف الأول."
+            fi
+            if [ -s "$RUNNER_TEMP/engines.txt" ]; then
+              echo ""
+              echo '```'
+              cat "$RUNNER_TEMP/engines.txt"
+              echo '```'
+            fi
+            echo ""
+            echo "المصدر: \`${SAHRA_ZIP:-?}\` · ${GITHUB_SHA:0:7}"
+            echo ""
+            echo "رابط ثابت لآخر نسخة دائماً: https://github.com/${REPO}/releases/latest/download/SahraMAC.ipa"
+          } > "$NOTES"
+
+          ok=0
+          for i in 1 2 3; do
+            gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+            if gh release create "$TAG" ipa/*.ipa --repo "$REPO" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES" --latest; then
+              ok=1; break
+            fi
+            echo "::warning::النشر فشل (محاولة $i) — إعادة بعد 20 ثانية"
+            sleep 20
+          done
+          if [ "$ok" != "1" ]; then echo "::error::تعذّر نشر الـIPA في Releases"; exit 1; fi
+
+          {
+            echo "## ✅ الـIPA جاهز — السهرة ماك ${VER} (${BLD})"
+            echo ""
+            echo "- صفحة النسخة: https://github.com/${REPO}/releases/tag/${TAG}"
+            echo "- تنزيل مباشر: https://github.com/${REPO}/releases/download/${TAG}/SahraMAC.ipa"
+            echo "- رابط ثابت لآخر نسخة دائماً: https://github.com/${REPO}/releases/latest/download/SahraMAC.ipa"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "✅ https://github.com/${REPO}/releases/tag/${TAG}"
+
+          # نُبقي آخر SAHRA_KEEP_RELEASES نسخ فقط (ونحذف أي مسودة بقيت من بناء أُلغي)
+          KEEP="${SAHRA_KEEP_RELEASES:-3}"
+          case "$KEEP" in ''|*[!0-9]*) KEEP=3;; esac
+          if [ "$KEEP" -lt 1 ]; then KEEP=1; fi
+          JQ='map(select(.tag_name | startswith("ipa-"))) as $all | ($all | map(select(.draft))) + ($all | map(select(.draft | not)) | sort_by(.published_at, .id) | reverse | .['"$KEEP"':]) | .[] | "\(.id) \(.tag_name)"'
+          if gh api "repos/${REPO}/releases?per_page=100" --jq "$JQ" > "$RUNNER_TEMP/old-releases.txt"; then
+            while read -r id tag; do
+              [ -n "$id" ] || continue
+              if [ "$tag" = "$TAG" ]; then continue; fi
+              if gh api -X DELETE "repos/${REPO}/releases/${id}" >/dev/null 2>&1; then echo "🗑 حُذفت نسخة قديمة: $tag"; fi
+              gh api -X DELETE "repos/${REPO}/git/refs/tags/${tag}" >/dev/null 2>&1 || true
+            done < "$RUNNER_TEMP/old-releases.txt"
+          fi
+
+      - name: Build logs
+        if: failure()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          echo "── أسطر الأخطاء ──"
+          grep -h -E "error:|fatal error|Undefined symbol|BUILD FAILED|No such file" build-logs/*.log 2>/dev/null | awk '!seen[$0]++' | tail -n 60 || true
+          for f in build-logs/*.log; do
+            echo "::group::$(basename "$f") — آخر 150 سطر"
+            tail -n 150 "$f"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        continue-on-error: true
+        with:
+          name: build-logs
+          path: build-logs
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Free Artifacts storage
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO="$GITHUB_REPOSITORY"
+          LIST="$RUNNER_TEMP/artifacts.txt"
+          gh api --paginate "repos/${REPO}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | "\(.id) \(.size_in_bytes) \(.workflow_run.id // 0)"' > "$LIST"
+          n=0; bytes=0
+          while read -r id size run; do
+            [ -n "$id" ] || continue
+            if [ "$run" = "$GITHUB_RUN_ID" ]; then continue; fi   # سجلات هذا التشغيل تبقى
+            if gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" >/dev/null 2>&1; then
+              n=$((n + 1)); bytes=$((bytes + size))
+            fi
+          done < "$LIST"
+          mb=$((bytes / 1048576))
+          echo "🧹 Deleted $n old artifacts (~${mb} MB)"
+          if [ "$n" -gt 0 ]; then
+            echo "🧹 حُذف $n ملف Artifacts قديم (~${mb} MB). GitHub يحدّث عدّاد المساحة خلال 6–12 ساعة — والـIPA ما يعتمد عليها (صار في Releases)." >> "$GITHUB_STEP_SUMMARY"
+          fi
